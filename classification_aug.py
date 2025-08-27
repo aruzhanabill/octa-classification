@@ -1,7 +1,6 @@
 #Augmentations + test accuracy logging 
 
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "1"
 import torch
 import pandas as pd
 from torch.utils.data import Dataset, DataLoader
@@ -14,8 +13,6 @@ from PIL import Image
 from torchvision import transforms
 from torchvision.transforms import RandAugment
 from transformers import AutoImageProcessor, ViTForImageClassification
-
-
 
 #Configs 
 output_dir = "./vit-hba1c-checkpoints"
@@ -30,18 +27,19 @@ learning_rate = 2e-4
 save_total_limit = 2
 img_size = 224  # ViT default input size
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+device = torch.device("cuda:1" if torch.cuda.is_available() else "cpu")
+
 
 #Image augmentations 
 train_transform = transforms.Compose([
     transforms.RandomResizedCrop(img_size, scale=(0.6, 1.0)),
     transforms.RandomRotation((0, 75)),
     transforms.RandomHorizontalFlip(),
-    transforms.RandomVerticalFlip(p=0.5)
-    transforms.RandomAffine(degrees=15, translate=(0.1, 0.1), scale=(0.9, 1.1), shear=10) #affine transformations 
-    transforms.RandomPerspective(distortion_scale=0.2, p=0.5) #warping/distortions 
-
-    RandAugment(num_ops=2, magnitude=7),
+    transforms.RandomVerticalFlip(p=0.5),
+    transforms.RandomAffine(degrees=15, translate=(0.1, 0.1), scale=(0.9, 1.1), shear=10), #affine transforms 
+    transforms.RandomPerspective(distortion_scale=0.2, p=0.5), #warps/distortions
+    RandAugment(num_ops=2, magnitude=7), 
     transforms.ToTensor(),
 ]) #maybe consider gaussian noise/ albumentations library?
 
@@ -109,39 +107,24 @@ train_df = segmented_df[segmented_df['recommended_split'] == 'train']
 val_df   = segmented_df[segmented_df['recommended_split'] == 'val']
 test_df  = segmented_df[segmented_df['recommended_split'] == 'test']
 
-train_dataset = HbA1cImageDataset(train_df, processor=AutoImageProcessor.from_pretrained("google/vit-base-patch16-224-in21k"),
-                                  transform=train_transform)
-val_dataset   = HbA1cImageDataset(val_df, processor=AutoImageProcessor.from_pretrained("google/vit-base-patch16-224-in21k"),
-                                  transform=val_transform)
-test_dataset  = HbA1cImageDataset(test_df, processor=AutoImageProcessor.from_pretrained("google/vit-base-patch16-224-in21k"),
-                                  transform=val_transform)
+processor = AutoImageProcessor.from_pretrained("google/vit-base-patch16-224-in21k")
+
+train_dataset = HbA1cImageDataset(train_df, processor, transform=train_transform)
+val_dataset   = HbA1cImageDataset(val_df, processor, transform=val_transform)
+test_dataset  = HbA1cImageDataset(test_df, processor, transform=val_transform)
 
 train_loader = DataLoader(train_dataset, batch_size=train_batch_size, shuffle=True)
 val_loader   = DataLoader(val_dataset, batch_size=eval_batch_size)
 test_loader  = DataLoader(test_dataset, batch_size=eval_batch_size)
 
-#model 
-processor = AutoImageProcessor.from_pretrained("google/vit-base-patch16-224-in21k")
+#Model 
 id_to_label = {v: k for k, v in label_to_id.items()}
-
-# Force CPU first
 model = ViTForImageClassification.from_pretrained(
     "google/vit-base-patch16-224-in21k",
     num_labels=len(label_to_id),
     id2label=id_to_label,
     label2id=label_to_id
 )
-model.to("cpu")  # load fully on CPU
-torch.cuda.empty_cache()
-model.to("cuda:0")  # GPU 1 is cuda:0 because of CUDA_VISIBLE_DEVICES=1
-'''
-model = ViTForImageClassification.from_pretrained(
-    "google/vit-base-patch16-224-in21k",
-    num_labels=len(label_to_id),
-    id2label=id_to_label,
-    label2id=label_to_id
-)
-'''
 model.to(device)
 
 optimizer = AdamW(model.parameters(), lr=learning_rate)
@@ -212,7 +195,6 @@ for epoch in range(num_epochs):
             os.remove(old_ckpt)
         print("Saved best model!")
 
-
 #Testing 
 model.load_state_dict(torch.load(checkpoint_paths[-1]))
 model.eval()
@@ -224,7 +206,7 @@ with torch.no_grad():
         labels = batch['labels'].to(device)
         outputs = model(inputs)
         logits = outputs.logits
-        loss = criterion(logits, labels)   # compute test loss
+        loss = criterion(logits, labels)
         test_loss += loss.item() * inputs.size(0)
 
         preds = torch.argmax(logits, dim=1)
@@ -239,6 +221,5 @@ print("Classification Report:")
 print(classification_report(test_labels, test_preds, target_names=list(label_to_id.keys()), zero_division=0))
 
 # Log to TensorBoard
-writer.add_scalar("Loss/test", test_loss, num_epochs)      # use num_epochs so it appears after training ends
+writer.add_scalar("Loss/test", test_loss, num_epochs)
 writer.add_scalar("Accuracy/test", test_acc, num_epochs)
-
